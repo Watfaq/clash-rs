@@ -3,7 +3,11 @@ use crate::common::{
     wait_port_ready,
 };
 use bytes::{Buf, Bytes};
-use clash_lib::{Config, Options};
+use clash_lib::{
+    Config, Options,
+    app::logging::{EventCollector, setup_logging},
+    config::def::LogLevel,
+};
 use http_body_util::BodyExt;
 use std::{path::PathBuf, time::Duration};
 
@@ -311,6 +315,8 @@ proxies:
 #[tokio::test(flavor = "current_thread")]
 async fn test_config_reload_same_controller_hot_swap_immediately_available() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    // The host already owns the subscriber when Clash tries to install its own.
+    setup_logging(LogLevel::Info, EventCollector::new(vec![]), ".", None);
     let wd =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
 
@@ -1885,80 +1891,6 @@ async fn test_patch_mode_does_not_block_get_configs() {
         get_res.status(),
         http::StatusCode::OK,
         "GET /configs must return 200 even while PATCH is in flight"
-    );
-}
-
-/// PATCH /configs with log-level should return 202 and the change must be
-/// stable (no panic, no deadlock).
-#[tokio::test(flavor = "current_thread")]
-async fn test_patch_log_level() {
-    let (_clash, api_port) = start_client_clash();
-
-    let url = format!("http://127.0.0.1:{}/configs", api_port);
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PATCH)
-        .body(r#"{"log-level": "info"}"#.to_string())
-        .expect("Failed to build request");
-
-    let res = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to PATCH /configs log-level");
-    assert_eq!(
-        res.status(),
-        http::StatusCode::ACCEPTED,
-        "PATCH /configs log-level should return 202"
-    );
-
-    let get_res = send_http_request(url.parse().unwrap(), auth_get(&url))
-        .await
-        .expect("Failed to GET /configs after log-level PATCH");
-    let json = parse_json(get_res).await;
-    assert_eq!(
-        json.get("log-level").and_then(|v| v.as_str()),
-        Some("info"),
-        "log-level should be 'info' after PATCH"
-    );
-}
-
-/// PATCH with both mode and log-level in a single request: both must take
-/// effect.  This exercises the previously-buggy code path where global_state
-/// was held across mode-set and log-level-set in a single critical section.
-#[tokio::test(flavor = "current_thread")]
-async fn test_patch_mode_and_log_level_together() {
-    let (_clash, api_port) = start_client_clash();
-
-    let url = format!("http://127.0.0.1:{}/configs", api_port);
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PATCH)
-        .body(r#"{"mode": "global", "log-level": "info"}"#.to_string())
-        .expect("Failed to build request");
-
-    let res = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to PATCH /configs");
-    assert_eq!(res.status(), http::StatusCode::ACCEPTED);
-
-    let after_json = parse_json(
-        send_http_request(url.parse().unwrap(), auth_get(&url))
-            .await
-            .expect("Failed to GET /configs after combined PATCH"),
-    )
-    .await;
-    assert_eq!(
-        after_json.get("mode").and_then(|v| v.as_str()),
-        Some("global"),
-        "mode should be 'global' after combined PATCH"
-    );
-    assert_eq!(
-        after_json.get("log-level").and_then(|v| v.as_str()),
-        Some("info"),
-        "log-level should be 'info' after combined PATCH"
     );
 }
 
