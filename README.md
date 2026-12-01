@@ -141,6 +141,12 @@ Options:
   -h, --help                       Print help
 ```
 
+**BREAKING CHANGE** — Profiles that reference assets outside the working
+directory (`-d`) can now fail to load or reload. Move those assets under `-d`
+and update their paths, or add their absolute parent directories to `SAFE_PATHS`.
+To opt out, set `SKIP_SAFE_PATH_CHECK=true` in the core process environment.
+See [Safe paths](COMPATIBILITY.md#safe-paths).
+
 To use ClashRS as a drop-in replacement for Mihomo, see [Mihomo compatibility](COMPATIBILITY.md).
 
 ## FFI

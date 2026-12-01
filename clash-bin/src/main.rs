@@ -232,6 +232,7 @@ fn main() -> anyhow::Result<()> {
 
     let directory =
         std::path::absolute(cli.directory.as_deref().unwrap_or(Path::new(".")))?;
+    clash::config::safe_paths::SafePaths::install(&directory, cli.compatibility)?;
     let file = directory.join(cli.config).to_string_lossy().to_string();
 
     if !Path::new(&file).exists() {

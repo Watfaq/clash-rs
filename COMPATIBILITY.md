@@ -42,3 +42,25 @@ same directory. A profile reload keeps the cache file chosen at startup.
 If you previously ran ClashRS in compatibility mode with `cache.db`, reselect
 your proxies on the first run after upgrading. ClashRS saves those selections
 in `clash-rs-cache.db` and leaves the old file available to Mihomo.
+
+## Safe paths
+
+The CLI checks configuration-supplied paths by default, including GeoData,
+provider files and caches, certificates, dashboard files, and explicit profile
+paths sent to the reload API. Relative paths resolve from `-d` (the current
+directory when omitted). Safe paths apply in both normal and compatibility
+modes. You can explicitly select a startup profile outside this
+directory with `-f`. Reloading that same profile with an empty API request
+keeps the startup selection.
+
+Set `SAFE_PATHS` in the core process environment to allow additional absolute
+directories. Separate entries with `;` on Windows or `:` on Unix. For example,
+on Linux, `SAFE_PATHS=/srv/providers:/srv/geodata` allows configuration files
+to reference assets under either directory. An explicitly listed directory can
+be a symbolic link or Windows junction. ClashRS resolves it at startup. When
+listed link roots overlap, the most specific match applies. ClashRS checks
+each path below that root and rejects further symlinks or Windows reparse points.
+
+Set `SKIP_SAFE_PATH_CHECK=true` to allow paths outside the configured roots.
+The values `1`, `t`, `T`, `true`, `TRUE`, and `True` enable this switch.
+The core reads both environment variables at startup.

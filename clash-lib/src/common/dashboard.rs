@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use crate::{
     Error,
     common::{http::HttpClient, utils::download},
+    config::safe_paths::SafePaths,
 };
 
 /// Downloads and extracts a dashboard archive (zip or tgz) to `dir`.
@@ -24,7 +25,10 @@ pub async fn download_dashboard<P: AsRef<Path>>(
     download_url: &str,
     http_client: &HttpClient,
 ) -> Result<(), Error> {
-    let dir = dir.as_ref();
+    let checked_dir = SafePaths::current()
+        .map(|root| root.asset_path(dir.as_ref()))
+        .transpose()?;
+    let dir = checked_dir.as_deref().unwrap_or(dir.as_ref());
 
     // Parse the URL fragment to extract parameters (same convention as
     // `common::utils::download` uses for `_clash_outbound`).
@@ -148,6 +152,22 @@ fn ensure_parent(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn entry_destination(directory: &Path, relative: &Path) -> Result<PathBuf, Error> {
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(Error::InvalidConfig(
+            "dashboard entry outside extraction directory".into(),
+        ));
+    }
+    let entry = directory.join(relative);
+    if let Some(root) = SafePaths::current() {
+        root.asset_path(&entry)?;
+    }
+    Ok(entry)
+}
+
 fn extract_zip(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
@@ -220,7 +240,7 @@ fn extract_zip(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
             continue;
         }
 
-        let dest = target_dir.join(&rel);
+        let dest = entry_destination(target_dir, &rel)?;
         let is_dir = name.ends_with('/');
         if is_dir {
             fs::create_dir_all(&dest)?;
@@ -345,7 +365,7 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
             continue;
         }
 
-        let dest = target_dir.join(&rel);
+        let dest = entry_destination(target_dir, &rel)?;
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(&dest)?;
         } else {
