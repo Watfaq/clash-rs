@@ -57,6 +57,7 @@ tun = [
     "dep:smoltcp",
 ]
 redir = []
+wintun-embed = ["tun", "tun-rs/wintun-embed"]
 zero_copy = []
 bench = ["dep:criterion"]
 telemetry = ["tokio/tracing", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]
@@ -155,7 +156,7 @@ tar = "0.4"
 rust-embed = { version = "8", optional = true }
 
 # TUN
-tun-rs = { version = "2", features = ["async", "async_framed"], optional = true }
+tun-rs = { version = "2.8.19", features = ["async", "async_framed"], optional = true }
 watfaq-netstack = { path = "../clash-netstack", optional = true }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 
@@ -194,13 +195,13 @@ tor-rtcompat = { version = "0.48", optional = true, default-features = false, fe
 
 
 # Keep all Wind crates on the same exact revision.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "6859421397ecafd04728fe5f8e27bfb3d0a1ecdb", optional = true, default-features = false, features = ["client", "decode", "quinn"] }
-wind-core = { git = "https://github.com/rust-proxy/wind", rev = "6859421397ecafd04728fe5f8e27bfb3d0a1ecdb", optional = true, default-features = false }
+wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false, features = ["client", "decode", "quinn"] }
+wind-core = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false }
 # Cronet loads at runtime wherever the target supports it. Apple targets link the
 # static archive by default and only load a shared library with naive-dynamic;
 # Android links statically only when the naive-static feature is enabled.
-wind-naive = { git = "https://github.com/rust-proxy/wind", rev = "6859421397ecafd04728fe5f8e27bfb3d0a1ecdb", optional = true, default-features = false }
-wind-quic = { git = "https://github.com/rust-proxy/wind", rev = "6859421397ecafd04728fe5f8e27bfb3d0a1ecdb", optional = true, default-features = false, features = ["quinn"] }
+wind-naive = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false }
+wind-quic = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", optional = true, default-features = false, features = ["quinn"] }
 # Keep Wind's Quinn fork separate from the crates.io Quinn used by Hysteria2.
 wind-quinn = { package = "quinn", git = "https://github.com/Tipuch/quinn.git", branch = "bbrv3", optional = true, default-features = false, features = ["runtime-tokio"] }
 
@@ -258,8 +259,8 @@ moka = { version = "0.12", features = ["future"] }
 # quinn/tls.rs imports `quinn::outbound`, which only exists with `client`.
 # Without it, a build without the `tuic` feature (e.g. `cargo test -p
 # clash-lib`) fails to compile wind-tuic.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "6859421397ecafd04728fe5f8e27bfb3d0a1ecdb", default-features = false, features = ["server", "client", "quinn"] }
-wind-base = { git = "https://github.com/rust-proxy/wind", rev = "6859421397ecafd04728fe5f8e27bfb3d0a1ecdb" }
+wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78", default-features = false, features = ["server", "client", "quinn"] }
+wind-base = { git = "https://github.com/rust-proxy/wind", rev = "5244a949586d030fe556e38efe26cbe7cff25d78" }
 eyre = "0.6"
 
 [build-dependencies]
