@@ -35,10 +35,7 @@ jobs:
       rustflags: ""
       enable-tmate: false
       enable-sccache: true
-      # The reusable workflow keys sccache caches by run id, so every run
-      # writes a fresh cache per target. Cap PR caches to limit Actions
-      # storage growth; master/tag builds keep a larger warm cache.
-      sccache-max-size: "${{ github.event_name == 'pull_request' && '150M' || '500M' }}"
+      sccache-max-size: "500M"
       only-clippy-tests-on-pr: true
       cross-docker-tests: true
 
@@ -72,11 +69,11 @@ jobs:
     # without publishing anything useful.
     if: github.event_name != 'pull_request'
     needs: [build]
-    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@v2.0.4
+    uses: rust-proxy/workflows/.github/workflows/docker-publish.yml@8f9f159e4bbdd0f33e6f1cb6868977e5c924a0b7
     with:
       docker-file: '.github/Dockerfile'
       image-name: 'clash-rs'
       platforms: 'linux/amd64,linux/arm64'
       binary-dir: './packages'
-      server-binary-amd64: 'clash-rs-x86_64-unknown-linux-musl'
-      server-binary-arm64: 'clash-rs-aarch64-unknown-linux-musl'
+      server-binary-amd64: 'clash-rs-x86_64-unknown-linux-gnu'
+      server-binary-arm64: 'clash-rs-aarch64-unknown-linux-gnu'

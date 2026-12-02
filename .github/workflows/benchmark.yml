@@ -34,17 +34,22 @@ jobs:
           fetch-depth: 0  # Full history for comparison
           ref: ${{ github.event.pull_request.head.sha }}
 
+      # An older PR head can predate the action used by this workflow.
+      - name: Checkout cache action from workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-actions
+          sparse-checkout: /.github/actions/setup-sccache/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Separate key from the old --all-features cache: rust-cache does not
-          # re-save on an exact hit, so the stale artifacts would never be replaced.
-          key: benchmark-default-features-${{ runner.os }}
+      - uses: ./.workflow-actions/.github/actions/setup-sccache
 
       - name: Install system dependencies
         run: |
