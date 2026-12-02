@@ -8,18 +8,18 @@ on:
     branches: ["master"]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   compile:
-    name: Coverage
+    name: Coverage (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        # Coverage is only collected on Ubuntu for pull requests; the full
-        # macOS/Windows set runs on pushes to master and on release tags.
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-latest", "windows-latest", "ubuntu-latest"]') }}
+        os: >-
+          ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+              && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-15-intel", "windows-latest", "ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
