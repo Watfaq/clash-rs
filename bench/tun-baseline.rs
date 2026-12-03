@@ -10,8 +10,10 @@ tempfile = "3"
 ---
 
 use std::{
-    env, fs,
-    io::{Seek, Write},
+    env,
+    fmt::Write,
+    fs,
+    io::Seek,
     path::Path,
     process::{Command, Stdio},
 };
@@ -19,6 +21,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod tun_report;
 
 const FILE: &str = "tun-benchmark.json";
 const CURRENT: &str = "benchmark-pr.json";
@@ -103,27 +107,21 @@ fn compare(
     repo: &str,
     server: &str,
 ) -> Result<()> {
-    let mut report = Command::new("python3");
-    report.current_dir(dir).args([
-        "bench/compare_results.py",
-        "--current",
-        CURRENT,
-        "--output",
-        REPORT,
-    ]);
-    let mut file;
+    let mut stored = None;
     let note = match gist {
         None => "Master baseline Gist is not configured.".into(),
         Some(Err(error)) => {
             eprintln!("{error}");
             "Master baseline Gist is unavailable.".into()
         }
-        Some(Ok(bytes)) => match baseline(&bytes, repo)? {
-            None => "No master benchmark has been published yet.".into(),
-            Some((data, source)) => {
-                file = tempfile::NamedTempFile::new()?;
-                serde_json::to_writer(&mut file, &data)?;
-                report.arg("--baseline").arg(file.path());
+        Some(Ok(bytes)) => match baseline(&bytes, repo) {
+            Err(error) => {
+                eprintln!("Invalid master baseline: {error}");
+                "Master baseline Gist contains an invalid benchmark.".into()
+            }
+            Ok(None) => "No master benchmark has been published yet.".into(),
+            Ok(Some((data, source))) => {
+                stored = Some(data);
                 let url = format!("{server}/{repo}");
                 let Source { sha, run_id, .. } = source;
                 format!(
@@ -134,12 +132,10 @@ fn compare(
             }
         },
     };
-    ensure!(
-        report.status()?.success(),
-        "Benchmark report generation failed."
-    );
-    let mut comment = fs::OpenOptions::new().append(true).open(dir.join(REPORT))?;
+    let current = serde_json::from_slice(&fs::read(dir.join(CURRENT))?)?;
+    let (mut comment, _) = tun_report::render(&current, stored.as_ref())?;
     writeln!(comment, "\n\n{note}")?;
+    fs::write(dir.join(REPORT), comment)?;
     Ok(())
 }
 
@@ -224,16 +220,11 @@ mod tests {
     const SERVER: &str = "https://github.com";
 
     fn current() -> Value {
-        json!({"tun": {"throughput_bps": 2_000_000_000_u64, "bytes_transferred": 1000, "duration_seconds": 10}})
+        json!({"build_profile": "dev", "tun": {"throughput_bps": 2_000_000_000_u64, "bytes_transferred": 1000, "duration_seconds": 10}})
     }
 
     fn comment(gist: Option<Result<Vec<u8>>>) -> Result<String> {
         let dir = tempfile::tempdir()?;
-        fs::create_dir(dir.path().join("bench"))?;
-        fs::write(
-            dir.path().join("bench/compare_results.py"),
-            include_str!("compare_results.py"),
-        )?;
         fs::write(dir.path().join(CURRENT), current().to_string())?;
         compare(dir.path(), gist, REPO, SERVER)?;
         Ok(fs::read_to_string(dir.path().join(REPORT))?)
@@ -249,6 +240,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_stored_benchmark_reports_current_measurement() -> Result<()> {
+        let gist = json!({"files": {(FILE): {"content": "{"}}});
+        let report = comment(Some(Ok(serde_json::to_vec(&gist)?)))?;
+        assert!(report.contains("2.00 Gbps"));
+        assert!(
+            report.contains("Master baseline Gist contains an invalid benchmark.")
+        );
+        assert!(!report.contains("Comparison with Baseline"));
+        Ok(())
+    }
+
+    #[test]
     fn available_gist_compares_with_master() -> Result<()> {
         let mut data = current();
         data["tun"]["throughput_bps"] = json!(1_000_000_000);
@@ -258,6 +261,15 @@ mod tests {
         assert!(report.contains("Comparison with Baseline (master)"));
         assert!(report.contains("+100.0%"));
         assert!(report.contains("/actions/runs/7"));
+
+        data.as_object_mut()
+            .context("expected measurement object")?
+            .remove("build_profile");
+        let gist = json!({"files": {(FILE): {"content": data.to_string()}}});
+        let report = comment(Some(Ok(serde_json::to_vec(&gist)?)))?;
+        assert!(report.contains("2.00 Gbps"));
+        assert!(report.contains("Skipped comparison with the `release` baseline."));
+        assert!(!report.contains("Comparison with Baseline"));
         Ok(())
     }
 
@@ -301,6 +313,11 @@ mod tests {
             String::from_utf8_lossy(&failed.stderr).contains("Gist fetch failed")
         );
         let patch = dir.path().join("patch.json");
+        assert!(!patch.exists());
+
+        let invalid = json!({"files": {(FILE): {"content": "{"}}});
+        fs::write(dir.path().join("gist.json"), serde_json::to_vec(&invalid)?)?;
+        assert!(!publish.output()?.status.success());
         assert!(!patch.exists());
 
         fs::write(dir.path().join("gist.json"), r#"{"files":{}}"#)?;
