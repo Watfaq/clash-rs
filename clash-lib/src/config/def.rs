@@ -464,9 +464,9 @@ pub struct Config {
     pub external_controller_cors: Option<ExternalControllerCors>,
     /// Legacy fallback for `external-controller-cors.allow-origins`.
     pub cors_allow_origins: Option<Vec<String>>,
-    /// outbound interface name
-    /// # Note
-    /// - not implemented yet
+    /// Outbound interface name or local IP address to use when TUN is enabled.
+    /// On FreeBSD, leave this unset to use the default route.
+    #[serde(alias = "interface-name")]
     pub interface: Option<String>,
     /// fwmark on Linux only
     /// # Note
