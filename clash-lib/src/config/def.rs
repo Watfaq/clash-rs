@@ -182,7 +182,7 @@ impl Display for LogLevel {
 ///   #   dot: 127.0.0.1:53554
 ///   #   doh: 127.0.0.1:53555
 ///
-///   # ipv6: false # when the false, response to AAAA questions will be empty
+///   # ipv6: false # Enable IPv6 in the DNS resolver
 ///
 ///   # These nameservers are used to resolve the DNS nameserver hostnames
 /// below.   # Specify IP addresses only
@@ -191,6 +191,7 @@ impl Display for LogLevel {
 ///     - 8.8.8.8
 ///   enhanced-mode: fake-ip
 ///   fake-ip-range: 198.18.0.2/16 # Fake IP addresses pool CIDR
+///   # fake-ip-range6: fdfe:dcba:9876::1/64 # Optional IPv6 pool
 ///   # use-hosts: true # lookup hosts and return IP record
 ///
 ///   # Hostnames in this list will not be resolved with fake IPs
@@ -681,7 +682,7 @@ pub enum DNSListen {
 /// ```yaml
 /// dns:
 ///   enable: true
-///   ipv6: false # when the false, response to AAAA questions will be empty
+///   ipv6: false # Enable IPv6 in the DNS resolver
 ///   listen:
 ///     udp: 127.0.0.1:53553
 ///     tcp: 127.0.0.1:53553
@@ -706,7 +707,8 @@ pub struct DNS {
     /// When disabled, system DNS config will be used
     /// All other DNS related options will only be used when this is enabled
     pub enable: bool,
-    /// When false, response to AAAA questions will be empty
+    /// When false, AAAA answers are empty except for names forwarded upstream
+    /// by fake-IP exclusions.
     pub ipv6: bool,
     /// Whether to use `Config::hosts` when resolving hostnames
     #[educe(Default = true)]
@@ -725,6 +727,11 @@ pub struct DNS {
     /// Fake IP addresses pool CIDR
     #[educe(Default = "198.18.0.1/16")]
     pub fake_ip_range: String,
+    /// Optional IPv6 fake-IP pool CIDR, empty by default.
+    /// Requires both `ipv6` and `dns.ipv6`.
+    /// TUN takes its IPv6 address from this range unless `gateway-v6` is set,
+    /// except on macOS, where `gateway-v6` has to be set.
+    pub fake_ip_range6: String,
     /// Fake IP addresses filter
     pub fake_ip_filter: Vec<String>,
     /// Default nameservers, used to resolve DoH hostnames

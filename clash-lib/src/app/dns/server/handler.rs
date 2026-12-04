@@ -30,7 +30,14 @@ pub async fn exchange_with_resolver<'a>(
             return Ok(build_dns_response_message(req, true, false));
         }
     }
-    if query.query_type() != RecordType::A || !resolver.fake_ip_enabled() {
+    let fake = enhanced && resolver.fake_ip_enabled();
+    if fake
+        && query.query_type() == RecordType::AAAA
+        && let Some(response) = resolver.fake_ip_ipv6_response(req).await
+    {
+        return Ok(response);
+    }
+    if !fake || query.query_type() != RecordType::A {
         return match resolver.exchange(req).await {
             Ok(m) => Ok(m),
             Err(e) => {
@@ -41,14 +48,12 @@ pub async fn exchange_with_resolver<'a>(
     }
 
     let name = query.name().clone();
-    let host = name.to_ascii();
+    let fqdn = name.to_ascii();
+    let host = fqdn.trim_end_matches('.');
 
     let mut res = build_dns_response_message(req, false, false);
 
-    match resolver
-        .resolve_v4(host.trim_end_matches('.'), enhanced)
-        .await
-    {
+    match resolver.resolve_v4(host, enhanced).await {
         Ok(resp) => match resp {
             Some(ip) => {
                 let rdata = RData::A(A(ip));
@@ -81,6 +86,35 @@ mod tests {
         rr::{Name, RecordType, rdata::TXT},
     };
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn fake_ip_listener_passes_excluded_aaaa_to_exchange() {
+        use watfaq_dns::DnsMessageExchanger as _;
+
+        let mut request = Message::query();
+        let name = Name::from_ascii("router.lan.").unwrap();
+        request.add_query(Query::query(name.clone(), RecordType::AAAA));
+        let mut upstream = build_dns_response_message(&request, false, false);
+        upstream.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::AAAA(hickory_proto::rr::rdata::AAAA("fd00::1".parse().unwrap())),
+        ));
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_ipv6().return_const(false);
+        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver.expect_fake_ip_ipv6_response().return_const(None);
+        let response = upstream.clone();
+        resolver
+            .expect_exchange()
+            .once()
+            .returning(move |_| Ok(response.clone()));
+        let exchanger = crate::app::dns::server::DnsMessageExchanger {
+            resolver: Arc::new(resolver),
+        };
+        assert!(exchanger.ipv6());
+        assert_eq!(exchanger.exchange(&request).await.unwrap(), upstream);
+    }
 
     #[tokio::test]
     async fn host_without_ipv4_address_gets_an_empty_answer() {
