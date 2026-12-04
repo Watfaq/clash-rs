@@ -33,6 +33,34 @@ Each default applies when its setting is omitted. For example,
 `./profiles/geosite.dat`. Reloading a profile applies these rules to the new
 configuration.
 
+## TUN routes
+
+Use `tun.route-address` to select destination prefixes and
+`tun.route-exclude-address` to remove subnets from that selection. For example,
+this sends `192.0.2.128/25` through the TUN:
+
+```yaml
+tun:
+  enable: true
+  route-address: [192.0.2.0/24]
+  route-exclude-address: [192.0.2.0/25]
+```
+
+Both normal and compatibility modes default `tun.auto-route` to `true`, as in
+Mihomo. The TUN device itself still requires `tun.enable: true`.
+
+With exclusions alone, the selection starts with all IPv4 addresses and
+includes all IPv6 addresses when `gateway-v6` is set. ClashRS adds any native
+`routes` to the selection before applying exclusions.
+
+With empty lists, `auto-route: true` uses full routing. On Linux, the bypass
+mark comes from `tun.so-mark`, then `routing-mark`, and finally the
+`tun.route-table` number (default `2468`). On Windows, when `dns-hijack` is
+enabled and the selected routes cover all IPv4 addresses, ClashRS sets DNS on
+the TUN adapter.
+
+With `auto-route: false`, the native `route-all` and `routes` settings apply.
+
 ## Saved proxy selections
 
 With `profile.store-selected` enabled, ClashRS reads and writes selections in
