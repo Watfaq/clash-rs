@@ -1334,6 +1334,7 @@ dependencies = [
  "arc-swap",
  "arti-client",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "axum-macros",
  "base64 0.23.1",
