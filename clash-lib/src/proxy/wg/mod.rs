@@ -193,11 +193,12 @@ impl Handler {
                             .dns
                             .as_ref()
                             .map(|server| {
+                                // Validated when the config is loaded; skip
+                                // anything unparsable rather than panic.
                                 server
                                     .iter()
-                                    .map(|s| {
-                                        (s.parse::<IpAddr>().unwrap(), 53).into()
-                                    })
+                                    .filter_map(|s| s.parse::<IpAddr>().ok())
+                                    .map(|ip| (ip, 53).into())
                                     .collect::<Vec<_>>()
                             })
                             .unwrap_or_default()
@@ -267,7 +268,15 @@ impl OutboundHandler for Handler {
                 .device_manager
                 .look_up_dns(
                     &sess.destination.host(),
-                    (server.parse::<IpAddr>().unwrap(), 53).into(),
+                    (
+                        server.parse::<IpAddr>().map_err(|_| {
+                            new_io_error(format!(
+                                "invalid wireguard dns server: {server}"
+                            ))
+                        })?,
+                        53,
+                    )
+                        .into(),
                 )
                 .await
                 .ok_or(new_io_error("invalid remote address"))?
