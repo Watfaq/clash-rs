@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   getProxies, getProxyProviders, getProxyDelay, getProviderProxyDelay,
-  updateProxyProvider, healthcheckProvider,
+  updateProxyProvider, healthcheckProvider, isProxyDown,
 } from '../lib/api';
 import { Activity, RefreshCw, Zap } from 'lucide-react';
 import type { Proxy, ProxyProvider } from '../lib/api';
@@ -17,6 +17,9 @@ function getLastDelay(history: Proxy['history']): number | undefined {
   if (!history || history.length === 0) return undefined;
   return history[history.length - 1]?.delay;
 }
+
+// Meets 4.5:1 on proxy cards in both themes, unlike the latency red.
+const DOWN_COLOR = 'var(--color-text-danger)';
 
 function getLatencyColor(delay: number | undefined): string {
   if (!delay || delay === 0) return '#8e8e93';
@@ -50,17 +53,22 @@ interface ProxyCardProps {
 
 function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
   const delay = getLastDelay(proxy.history);
-  const latencyColor = getLatencyColor(delay);
+  const down = isProxyDown(proxy);
+  const latencyColor = down ? DOWN_COLOR : getLatencyColor(delay);
   const typeStyle = getProxyTypeBadgeStyle(proxy.type);
   const { t } = useI18n();
 
   return (
     <div
       className="flex items-center gap-3 px-4 py-3 rounded-xl border"
-      style={{ background: 'var(--color-proxy-card-bg)', borderColor: 'var(--color-separator)' }}
+      style={{
+        background: 'var(--color-proxy-card-bg)',
+        borderColor: 'var(--color-separator)',
+      }}
+      title={down ? t('common.unavailableHint') : undefined}
     >
       <div className="flex-1 min-w-0">
-        <div className="text-[13px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
+        <div className="text-[13px] font-medium truncate" style={{ color: down ? 'var(--color-text-tertiary)' : 'var(--color-text-primary)' }}>
           {proxy.name}
         </div>
         <div className="flex items-center gap-1.5 mt-0.5">
@@ -72,7 +80,7 @@ function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
           </span>
           <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: latencyColor }} />
           <span className="text-[11px] font-mono" style={{ color: latencyColor }}>
-            {delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}
+            {down ? t('common.unavailable') : delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}
           </span>
         </div>
       </div>

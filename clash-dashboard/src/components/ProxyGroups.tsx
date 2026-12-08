@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getProxies, getProxyProviders, selectProxy, getGroupDelay } from '../lib/api';
+import { getProxies, getProxyProviders, selectProxy, getGroupDelay, isProxyDown } from '../lib/api';
 import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../i18n';
@@ -8,6 +8,9 @@ import { useI18n } from '../i18n';
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
 const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance'];
+
+// Meets 4.5:1 on proxy cards in both themes, unlike the latency red.
+const DOWN_COLOR = 'var(--color-text-danger)';
 
 function getLatencyColor(delay: number | undefined): string {
   if (!delay || delay === 0) return '#8e8e93';
@@ -242,14 +245,15 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                         const history = proxy?.history ?? [];
                         const latency = getLastDelay(history);
                         const isSelected = group.now === proxyName;
-                        const latencyColor = getLatencyColor(latency);
+                        const down = isProxyDown(proxy);
+                        const latencyColor = down ? DOWN_COLOR : getLatencyColor(latency);
                         const inner = (
                           <>
                             <div className="flex items-center gap-1 mb-0.5">
                               {isSelected && <Check size={11} className="text-white flex-shrink-0" />}
                               <div
                                 className="text-[12px] font-medium truncate"
-                                style={{ color: isSelected ? 'white' : 'var(--color-text-primary)' }}
+                                style={{ color: isSelected ? 'white' : down ? 'var(--color-text-tertiary)' : 'var(--color-text-primary)' }}
                               >
                                 {proxyName}
                               </div>
@@ -263,7 +267,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                                 className="text-[10px] font-mono"
                                 style={{ color: isSelected ? 'rgba(255,255,255,0.8)' : latencyColor }}
                               >
-                                {latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
+                                {down ? t('common.unavailable') : latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
                               </span>
                             </div>
                           </>
@@ -281,6 +285,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                             onClick={() => selectMutation.mutate({ group: group.name, proxy: proxyName })}
                             className="px-3 py-2 rounded-lg text-left border transition-all"
                             style={{ ...chipStyle, cursor: 'pointer' }}
+                            title={down ? t('common.unavailableHint') : undefined}
                           >
                             {inner}
                           </button>
@@ -289,6 +294,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                             key={proxyName}
                             className="px-3 py-2 rounded-lg text-left border"
                             style={chipStyle}
+                            title={down ? t('common.unavailableHint') : undefined}
                           >
                             {inner}
                           </div>
