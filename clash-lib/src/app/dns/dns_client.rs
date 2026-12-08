@@ -29,7 +29,7 @@ use crate::{
     Error,
     app::{
         dns::{self, RuleDispatch},
-        net::OutboundInterface,
+        net::{OutboundInterface, SharedOutboundInterface},
     },
     common::tls::{self, GLOBAL_ROOT_STORE},
     dns::{ThreadSafeDNSClient, dhcp::DhcpClient},
@@ -73,6 +73,7 @@ mod tests {
             inner: Arc::new(RwLock::new(Inner {
                 c: None,
                 bg_handle: None,
+                generation: 0,
             })),
             rebuild_lock: Default::default(),
             cfg: DnsConfig::Udp(addr, None, proxy.clone(), None),
@@ -81,9 +82,60 @@ mod tests {
             port: 53,
             net: DNSNetMode::Udp,
             iface: None,
+            default_iface: None,
             ecs,
             rule_dispatch: None,
         }
+    }
+
+    fn interface(name: &str, index: u32) -> OutboundInterface {
+        OutboundInterface::from(network_interface::NetworkInterface {
+            name: name.to_owned(),
+            addr: vec![],
+            mac_addr: None,
+            index,
+            internal: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn clients_follow_the_shared_interface_unless_pinned() {
+        let shared: SharedOutboundInterface =
+            Arc::new(RwLock::new(Some(interface("en0", 4))));
+        let mut client = client_with_ecs(None);
+        client.default_iface = Some(shared.clone());
+        assert_eq!(client.effective_iface().await.unwrap().name, "en0");
+
+        *shared.write().await = Some(interface("en7", 9));
+        assert_eq!(client.effective_iface().await.unwrap().index, 9);
+
+        client.iface = Some(interface("utun9", 30));
+        assert_eq!(client.effective_iface().await.unwrap().name, "utun9");
+    }
+
+    #[tokio::test]
+    async fn reset_drops_the_connection() {
+        let client = client_with_ecs(None);
+        let bg = tokio::spawn(std::future::pending::<()>());
+        client.inner.write().await.bg_handle = Some(bg);
+        client.reset().await;
+        let inner = client.inner.read().await;
+        assert!(inner.c.is_none() && inner.bg_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connection_overtaken_by_a_reset_is_not_kept() {
+        let client = client_with_ecs(None);
+        let generation = client.inner.read().await.generation;
+        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        client.reset().await;
+        assert!(client.publish(generation, c, bg).await.is_none());
+        assert!(client.live_client().await.is_none());
+
+        let generation = client.inner.read().await.generation;
+        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        assert!(client.publish(generation, c, bg).await.is_some());
+        assert!(client.live_client().await.is_some());
     }
 
     fn build_message(record_type: RecordType) -> Message {
@@ -192,7 +244,10 @@ pub struct Opts {
     pub host: url::Host<String>,
     pub port: u16,
     pub net: DNSNetMode,
+    /// Interface the nameserver config pins this client to.
     pub iface: Option<OutboundInterface>,
+    /// Interface to follow when `iface` is unset; read on every reconnect.
+    pub default_iface: Option<SharedOutboundInterface>,
     pub proxy: Arc<dyn OutboundHandler>,
     pub ecs: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
@@ -275,6 +330,9 @@ impl Display for DnsConfig {
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
     bg_handle: Option<JoinHandle<()>>,
+    /// Bumped by `reset`: a connection set up before it may use the old
+    /// interface, and is not kept.
+    generation: u64,
 }
 
 /// DnsClient
@@ -292,11 +350,20 @@ pub struct DnsClient {
     port: u16,
     net: DNSNetMode,
     iface: Option<OutboundInterface>,
+    default_iface: Option<SharedOutboundInterface>,
     ecs: Option<EdnsClientSubnet>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
 }
 
 impl DnsClient {
+    async fn effective_iface(&self) -> Option<OutboundInterface> {
+        match (&self.iface, &self.default_iface) {
+            (Some(iface), _) => Some(iface.clone()),
+            (None, Some(default)) => default.read().await.clone(),
+            (None, None) => None,
+        }
+    }
+
     /// The current client handle, if its background task is still running.
     async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
         let inner = self.inner.read().await;
@@ -304,6 +371,40 @@ impl DnsClient {
             (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
             _ => None,
         }
+    }
+
+    /// Connects and publishes the new client. A connection that a reset
+    /// overtook may use the interface from before it: it is dropped, and
+    /// the connect repeated with the current one. Run under `rebuild_lock`.
+    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
+        loop {
+            let generation = self.inner.read().await.generation;
+            let (client, bg) = self.rebuild_with_retries().await?;
+            if let Some(client) = self.publish(generation, client, bg).await {
+                return Ok(client);
+            }
+            info!(
+                "network changed while connecting, reconnecting: {}",
+                &self.cfg
+            );
+        }
+    }
+
+    /// Stores the client unless a reset happened since `generation`.
+    async fn publish(
+        &self,
+        generation: u64,
+        client: client::Client<DnsRuntimeProvider>,
+        bg: JoinHandle<()>,
+    ) -> Option<client::Client<DnsRuntimeProvider>> {
+        let mut inner = self.inner.write().await;
+        if inner.generation != generation {
+            bg.abort();
+            return None;
+        }
+        inner.c = Some(client.clone());
+        inner.bg_handle = Some(bg);
+        Some(client)
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.
@@ -316,7 +417,10 @@ impl DnsClient {
         const RETRY_DELAY: Duration = Duration::from_millis(200);
 
         for attempt in 0..=MAX_RETRIES {
-            match dns_stream_builder(&self.cfg, self.rule_dispatch.clone()).await {
+            let iface = self.effective_iface().await;
+            match dns_stream_builder(&self.cfg, iface, self.rule_dispatch.clone())
+                .await
+            {
                 Ok(result) => {
                     if attempt > 0 {
                         info!(
@@ -360,7 +464,8 @@ impl DnsClient {
         if matches!(opts.net, DNSNetMode::Dhcp) {
             let host = opts.host.to_string();
             return Ok(Arc::new(
-                DhcpClient::new(&host, opts.iface, opts.fw_mark).await,
+                DhcpClient::new(&host, opts.iface, opts.default_iface, opts.fw_mark)
+                    .await,
             ));
         }
 
@@ -419,6 +524,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
                     cfg,
@@ -427,6 +533,7 @@ impl DnsClient {
                     port: opts.port,
                     net: opts.net,
                     iface: opts.iface,
+                    default_iface: opts.default_iface.clone(),
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
                 }))
@@ -442,6 +549,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
 
@@ -451,6 +559,7 @@ impl DnsClient {
                     port: opts.port,
                     net: opts.net,
                     iface: opts.iface,
+                    default_iface: opts.default_iface.clone(),
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
                 }))
@@ -467,6 +576,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
                     cfg,
@@ -475,6 +585,7 @@ impl DnsClient {
                     port: opts.port,
                     net: opts.net,
                     iface: opts.iface,
+                    default_iface: opts.default_iface.clone(),
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
                 }))
@@ -491,6 +602,7 @@ impl DnsClient {
                     inner: Arc::new(RwLock::new(Inner {
                         c: None,
                         bg_handle: None,
+                        generation: 0,
                     })),
                     rebuild_lock: Default::default(),
 
@@ -500,6 +612,7 @@ impl DnsClient {
                     port: opts.port,
                     net: opts.net,
                     iface: opts.iface,
+                    default_iface: opts.default_iface.clone(),
                     ecs: opts.ecs.clone(),
                     rule_dispatch: opts.rule_dispatch.clone(),
                 }))
@@ -580,6 +693,15 @@ impl Client for DnsClient {
         format!("{}#{}:{}", self.net, self.host, self.port)
     }
 
+    async fn reset(&self) {
+        let mut inner = self.inner.write().await;
+        inner.generation += 1;
+        if let Some(bg) = inner.bg_handle.take() {
+            bg.abort();
+        }
+        inner.c = None;
+    }
+
     #[instrument(skip(msg), level = "trace")]
     async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
         // Neither lock is held across the upstream query: the client handle
@@ -600,11 +722,7 @@ impl Client for DnsClient {
                         } else {
                             info!("initializing dns client: {}", &self.cfg);
                         }
-                        let (client, bg) = self.rebuild_with_retries().await?;
-                        let mut inner = self.inner.write().await;
-                        inner.c = Some(client.clone());
-                        inner.bg_handle = Some(bg);
-                        client
+                        self.connect().await?
                     }
                 }
             }
@@ -628,11 +746,12 @@ impl Client for DnsClient {
 
 async fn dns_stream_builder(
     cfg: &DnsConfig,
+    iface: Option<OutboundInterface>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
 ) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), Error> {
     let dns_resolver = Arc::new(dns::SystemResolver::new(false)?);
     match cfg {
-        DnsConfig::Udp(addr, iface, proxy, fw_mark) => {
+        DnsConfig::Udp(addr, _, proxy, fw_mark) => {
             let stream = UdpClientStream::builder(
                 *addr,
                 DnsRuntimeProvider::new(
@@ -649,7 +768,7 @@ async fn dns_stream_builder(
             let (x, y) = client::Client::<DnsRuntimeProvider>::from_sender(stream);
             Ok((x, tokio::spawn(y)))
         }
-        DnsConfig::Tcp(addr, iface, proxy, fw_mark) => {
+        DnsConfig::Tcp(addr, _, proxy, fw_mark) => {
             let (stream_future, sender) = TcpClientStream::new(
                 *addr,
                 None,
@@ -669,7 +788,7 @@ async fn dns_stream_builder(
             let (x, y) = client::Client::<DnsRuntimeProvider>::new(stream, sender);
             Ok((x, tokio::spawn(y)))
         }
-        DnsConfig::Tls(addr, host, iface, proxy, fw_mark) => {
+        DnsConfig::Tls(addr, host, _, proxy, fw_mark) => {
             let mut tls_config = ClientConfig::builder()
                 .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                 .with_no_client_auth();
@@ -677,7 +796,6 @@ async fn dns_stream_builder(
 
             let addr = *addr;
             let host = host.clone();
-            let iface = iface.clone();
 
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|e| Error::DNSError(e.to_string()))?;
@@ -704,7 +822,7 @@ async fn dns_stream_builder(
             );
             Ok((x, tokio::spawn(y)))
         }
-        DnsConfig::Https(addr, host, iface, proxy, fw_mark) => {
+        DnsConfig::Https(addr, host, _, proxy, fw_mark) => {
             let mut tls_config = ClientConfig::builder()
                 .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                 .with_no_client_auth();

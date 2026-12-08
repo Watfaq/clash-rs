@@ -11,7 +11,9 @@
 //!
 //! When any loop ends or the runner is cancelled, the runner drops the other
 //! loops, including the UDP forwarding session. Accepted TCP streams run in
-//! separate tasks until their own I/O ends.
+//! separate tasks until their own I/O ends. When the outbound interface
+//! changes, the netstack is rebuilt over the same device and the TCP streams
+//! the old one accepted are closed.
 //!
 //! A disabled runner does nothing. A stopped runner opens and configures the
 //! device before spawning forwarding. Stop signals and joins the task, then
@@ -32,11 +34,16 @@ use tracing::{debug, error, info, warn};
 use crate::{
     Error,
     app::{
-        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
+        dispatcher::Dispatcher,
+        dns::ThreadSafeDNSResolver,
+        net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
     },
     config::config::{TunConfig, TunDnsHijack},
     proxy::tun::{
-        datagram::handle_inbound_datagram, device::open_device, routes,
+        datagram::handle_inbound_datagram,
+        device::open_device,
+        network_watch::{NetworkWatch, NetworkWatcher},
+        routes,
         stream::handle_inbound_stream,
     },
 };
@@ -95,7 +102,8 @@ impl TunState {
 
 pub struct TunRunner {
     cfg: TunConfig,
-    default_interface: Option<OutboundInterface>,
+    default_interface: SharedOutboundInterface,
+    selection: InterfaceSelection,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     state: tokio::sync::Mutex<TunState>,
@@ -106,7 +114,8 @@ pub struct TunRunner {
 impl TunRunner {
     pub fn new(
         cfg: TunConfig,
-        default_interface: Option<OutboundInterface>,
+        default_interface: SharedOutboundInterface,
+        selection: InterfaceSelection,
         dispatcher: Arc<Dispatcher>,
         resolver: ThreadSafeDNSResolver,
     ) -> Self {
@@ -118,6 +127,7 @@ impl TunRunner {
         Self {
             cfg,
             default_interface,
+            selection,
             dispatcher,
             resolver,
             state: tokio::sync::Mutex::new(state),
@@ -160,6 +170,12 @@ impl TunRunner {
             );
         }
         let cancel = CancellationToken::new();
+        let network = NetworkWatcher::start(NetworkWatch::new(
+            self.default_interface.clone(),
+            self.selection.clone(),
+            self.resolver.clone(),
+            self.cfg.route_all,
+        ));
         #[cfg(windows)]
         let receiving_tun =
             crate::app::net::ReceivingTun::register(device.if_index()?);
@@ -167,6 +183,7 @@ impl TunRunner {
             device,
             self.cfg.clone(),
             self.default_interface.clone(),
+            network,
             self.dispatcher.clone(),
             self.resolver.clone(),
             cancel.clone(),
@@ -253,44 +270,61 @@ impl SuspendedTun<'_> {
 async fn run(
     device: Arc<tun_rs::AsyncDevice>,
     cfg: TunConfig,
-    default_interface: Option<OutboundInterface>,
+    default_interface: SharedOutboundInterface,
+    mut network: NetworkWatcher,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
-    let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
-
     #[cfg(windows)]
     let closing_device = device.clone();
-    let framed = tun_rs::async_framed::DeviceFramed::new(
-        device,
-        tun_rs::async_framed::BytesCodec::new(),
-    );
-    let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
-    let (stack_sink, stack_stream) = stack.split();
 
-    let res = tokio::select! {
-        e = stack_to_tun(stack_stream, tun_sink) => Err(e),
-        e = tun_to_stack(tun_stream, stack_sink) => Err(e),
-        e = accept_tcp(
-            tcp_listener,
-            dispatcher.clone(),
-            default_interface.clone(),
-            cfg.so_mark,
-            &resolver,
-            &cfg.dns_interception,
-        ) => Err(e),
-        () = handle_inbound_datagram(
-            udp_socket,
-            dispatcher,
-            resolver.clone(),
-            default_interface,
-            cfg.so_mark,
-            cfg.dns_interception.clone(),
-        ) => Err(stopped("UDP handler")),
-        () = cancellation_token.cancelled() => {
-            info!("tun stop signal received");
-            Ok(())
+    // The stack is rebuilt over the same device when the outbound interface
+    // changes, so sessions started afterwards bind to the new one. TCP
+    // sessions accepted by the old stack end with it.
+    let res = loop {
+        let iface = default_interface.read().await.clone();
+        let generation = CancellationToken::new();
+        let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
+        let framed = tun_rs::async_framed::DeviceFramed::new(
+            device.clone(),
+            tun_rs::async_framed::BytesCodec::new(),
+        );
+        let (tun_sink, tun_stream) = StreamExt::split::<Bytes>(framed);
+        let (stack_sink, stack_stream) = stack.split();
+
+        let res = tokio::select! {
+            e = stack_to_tun(stack_stream, tun_sink) => Some(Err(e)),
+            e = tun_to_stack(tun_stream, stack_sink) => Some(Err(e)),
+            e = accept_tcp(
+                tcp_listener,
+                dispatcher.clone(),
+                iface.clone(),
+                cfg.so_mark,
+                &resolver,
+                &cfg.dns_interception,
+                &generation,
+            ) => Some(Err(e)),
+            () = handle_inbound_datagram(
+                udp_socket,
+                dispatcher.clone(),
+                resolver.clone(),
+                iface,
+                cfg.so_mark,
+                cfg.dns_interception.clone(),
+            ) => Some(Err(stopped("UDP handler"))),
+            () = network.rebound() => None,
+            () = cancellation_token.cancelled() => {
+                info!("tun stop signal received");
+                Some(Ok(()))
+            }
+        };
+        match res {
+            Some(res) => break res,
+            None => {
+                info!("restarting the TUN stack for the new outbound interface");
+                generation.cancel();
+            }
         }
     };
 
@@ -425,6 +459,7 @@ async fn accept_tcp(
     so_mark: Option<crate::app::net::SocketMark>,
     resolver: &ThreadSafeDNSResolver,
     dns_hijack: &TunDnsHijack,
+    generation: &CancellationToken,
 ) -> Error {
     let mut dns_sessions = futures::stream::FuturesUnordered::new();
     loop {
@@ -450,12 +485,21 @@ async fn accept_tcp(
             }
             continue;
         }
-        tokio::spawn(handle_inbound_stream(
+        let session = handle_inbound_stream(
             stream,
             dispatcher.clone(),
             default_interface.clone(),
             so_mark,
-        ));
+        );
+        let generation = generation.clone();
+        tokio::spawn(async move {
+            // The stack that accepted the stream is gone once its generation
+            // ends, so the stream could never make progress again.
+            tokio::select! {
+                () = session => {}
+                () = generation.cancelled() => {}
+            }
+        });
     }
 }
 
