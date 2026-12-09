@@ -6,10 +6,16 @@ use crate::{
 };
 use async_trait::async_trait;
 use rand::seq::IteratorRandom;
+use singleflight_async::SingleFlight;
+use std::{io, net::IpAddr, sync::Arc};
 use tracing::{debug, warn};
+
+type LookupResult = Result<Arc<[IpAddr]>, (io::ErrorKind, String)>;
 
 pub struct SystemResolver {
     ipv6: AtomicBool,
+    /// Concurrent lookups of a host share one getaddrinfo call.
+    lookups: SingleFlight<String, LookupResult>,
 }
 
 /// SystemResolver is a resolver that uses libc getaddrinfo to resolve
@@ -19,7 +25,20 @@ impl SystemResolver {
         debug!("creating system resolver with ipv6={}", ipv6);
         Ok(Self {
             ipv6: AtomicBool::new(ipv6),
+            lookups: Default::default(),
         })
+    }
+
+    async fn lookup_host(&self, host: &str) -> io::Result<Arc<[IpAddr]>> {
+        self.lookups
+            .work(host.to_owned(), || async move {
+                tokio::net::lookup_host(format!("{host}:0"))
+                    .await
+                    .map(|addrs| addrs.map(|a| a.ip()).collect())
+                    .map_err(|e| (e.kind(), e.to_string()))
+            })
+            .await
+            .map_err(|(kind, msg)| io::Error::new(kind, msg))
     }
 }
 
@@ -34,16 +53,17 @@ impl ClashResolver for SystemResolver {
             return Ok(Some(ip));
         }
 
-        let response = tokio::net::lookup_host(format!("{host}:0"))
+        let response = self
+            .lookup_host(host)
             .await?
-            .filter_map(|x| {
-                if self.ipv6() || x.is_ipv4() {
-                    Some(x.ip())
+            .iter()
+            .filter_map(|&ip| {
+                if self.ipv6() || ip.is_ipv4() {
+                    Some(ip)
                 } else {
                     warn!(
                         "resolved v6 address {} for {} but ipv6 is disabled",
-                        x.ip(),
-                        host
+                        ip, host
                     );
                     None
                 }
@@ -60,9 +80,11 @@ impl ClashResolver for SystemResolver {
         if let Some(std::net::IpAddr::V4(ip)) = parse_ip_literal(host) {
             return Ok(Some(ip));
         }
-        let response = tokio::net::lookup_host(format!("{host}:0"))
+        let response = self
+            .lookup_host(host)
             .await?
-            .filter_map(|ip| match ip.ip() {
+            .iter()
+            .filter_map(|ip| match *ip {
                 std::net::IpAddr::V4(ip) => Some(ip),
                 _ => None,
             })
@@ -81,9 +103,11 @@ impl ClashResolver for SystemResolver {
         if let Some(std::net::IpAddr::V6(ip)) = parse_ip_literal(host) {
             return Ok(Some(ip));
         }
-        let response = tokio::net::lookup_host(format!("{host}:0"))
+        let response = self
+            .lookup_host(host)
             .await?
-            .filter_map(|x| match x.ip() {
+            .iter()
+            .filter_map(|ip| match *ip {
                 std::net::IpAddr::V6(ip) => Some(ip),
                 _ => None,
             })
@@ -99,15 +123,12 @@ impl ClashResolver for SystemResolver {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![ip]);
         }
-        let response = tokio::net::lookup_host(format!("{host}:0"))
+        let response = self
+            .lookup_host(host)
             .await?
-            .filter_map(|x| {
-                if self.ipv6() || x.is_ipv4() {
-                    Some(x.ip())
-                } else {
-                    None
-                }
-            })
+            .iter()
+            .copied()
+            .filter(|ip| self.ipv6() || ip.is_ipv4())
             .collect::<Vec<_>>();
         Ok(response)
     }
@@ -160,5 +181,16 @@ mod tests {
         let resolver = SystemResolver::new(false).unwrap();
         let response = resolver.resolve("www.google.com", false).await.unwrap();
         assert!(response.is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_of_a_host_agree() {
+        let resolver = SystemResolver::new(false).unwrap();
+        let (all, v4) = tokio::join!(
+            resolver.resolve_all("localhost", false),
+            resolver.resolve_v4("localhost", false),
+        );
+        let v4 = std::net::IpAddr::V4(v4.unwrap().unwrap());
+        assert!(all.unwrap().contains(&v4));
     }
 }
