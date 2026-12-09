@@ -14,7 +14,8 @@
 //!   network changes again;
 //! - otherwise (other interfaces) nothing happens.
 //!
-//! Only macOS has an event source so far.
+//! macOS and Windows have event sources so far. Windows has no scoped default
+//! route to repair: sockets bind to the interface with `IP_UNICAST_IF`.
 
 use std::{
     future::Future,
@@ -66,6 +67,20 @@ impl LinkEvents for crate::app::net::link_monitor::RouteSocket {
         loop {
             let event = Self::next(self).await?;
             if !is_tunnel(event.index) {
+                return Ok(event);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl LinkEvents for crate::app::net::link_monitor::NotifySource {
+    async fn next(&mut self) -> io::Result<LinkEvent> {
+        loop {
+            let event = Self::next(self).await?;
+            // Our own TUN adapter, including the routes it installs, never
+            // carries outbound traffic.
+            if !crate::app::net::is_receiving_tun(event.index) {
                 return Ok(event);
             }
         }
@@ -315,11 +330,14 @@ pub(crate) struct NetworkWatcher {
 #[cfg(target_os = "macos")]
 type Source = crate::app::net::link_monitor::RouteSocket;
 
+#[cfg(windows)]
+type Source = crate::app::net::link_monitor::NotifySource;
+
 /// No event source on this platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) enum Source {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl LinkEvents for Source {
     async fn next(&mut self) -> io::Result<LinkEvent> {
         match *self {}
@@ -331,7 +349,7 @@ impl NetworkWatcher {
         if matches!(watch.selection, InterfaceSelection::Disabled) {
             return Self { watching: None };
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         match Source::open() {
             Ok(source) => {
                 return Self {

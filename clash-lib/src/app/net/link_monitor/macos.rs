@@ -1,31 +1,10 @@
-//! Notifications that an interface's link state or addresses changed.
-//!
-//! Only macOS has an event source so far: a `PF_ROUTE` socket, which the
-//! kernel writes to when an interface goes up or down (including around
-//! sleep) and when addresses are added or removed.
+//! The macOS `PF_ROUTE` event source.
 
-/// An interface's link state or addresses changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LinkEvent {
-    pub index: u32,
-    pub kind: LinkEventKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkEventKind {
-    /// The link went up or down, or its flags changed.
-    Link,
-    /// An address was added or removed.
-    Address,
-}
-
-#[cfg(target_os = "macos")]
-pub use macos::RouteSocket;
+use super::{LinkEvent, LinkEventKind};
 
 /// Decodes the interface and address messages a Darwin routing socket
 /// returns, ignoring every other message.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_route_messages(mut buf: &[u8]) -> Vec<LinkEvent> {
+pub(super) fn parse_route_messages(mut buf: &[u8]) -> Vec<LinkEvent> {
     // <net/route.h>
     const RTM_VERSION: u8 = 5;
     const RTM_NEWADDR: u8 = 0xc;
@@ -59,7 +38,10 @@ pub(crate) fn parse_route_messages(mut buf: &[u8]) -> Vec<LinkEvent> {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub use socket::RouteSocket;
+
+#[cfg(target_os = "macos")]
+mod socket {
     use std::{
         collections::VecDeque,
         io,

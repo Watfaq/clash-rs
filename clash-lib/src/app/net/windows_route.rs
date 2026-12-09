@@ -34,7 +34,7 @@ impl Drop for ReceivingTun {
     }
 }
 
-pub(super) fn is_receiving_tun(index: u32) -> bool {
+pub(crate) fn is_receiving_tun(index: u32) -> bool {
     RECEIVING_TUNS.lock().unwrap().contains(&index)
 }
 
