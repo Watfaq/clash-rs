@@ -505,6 +505,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?;
@@ -556,6 +557,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         // First connection: full handshake, which also caches a ticket.
@@ -654,6 +656,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         let result = handler.connect_stream(&session, resolver).await;
@@ -719,6 +722,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?;
@@ -775,6 +779,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?;
@@ -854,6 +859,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         let mut datagram = handler
@@ -913,6 +919,7 @@ mod tests {
             asn: None,
             traffic_stats: None,
             inbound_user: None,
+            process: Default::default(),
         };
 
         let mut datagram = handler
