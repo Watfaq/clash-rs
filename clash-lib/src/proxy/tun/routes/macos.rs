@@ -1,15 +1,8 @@
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
-
 use ipnet::IpNet;
 use tracing::warn;
 
-use super::scoped_default::{Install, RouteCommand, RouteOutput, ScopedDefaults};
 use crate::{
-    app::net::{OutboundInterface, get_outbound_interface},
-    common::errors::new_io_error,
+    app::net::OutboundInterface, common::errors::new_io_error,
     config::internal::config::TunConfig,
 };
 
@@ -47,60 +40,25 @@ pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
     }
 }
 
-struct Route;
-
-impl RouteCommand for Route {
-    fn run(&self, args: &[&str]) -> std::io::Result<RouteOutput> {
-        let output = std::process::Command::new("route").args(args).output()?;
-        Ok(RouteOutput::new(
-            output.status.success(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ))
-    }
-}
-
-/// Locked for every change, so a repair that finishes late cannot interleave
-/// with clean-up.
-static SCOPED: Mutex<ScopedDefaults> = Mutex::new(ScopedDefaults::new());
-
-fn scoped() -> std::sync::MutexGuard<'static, ScopedDefaults> {
-    SCOPED.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Add a default route scoped to the outbound interface, so that traffic
-/// bound to it bypasses the TUN routes.
-pub fn maybe_add_default_route() -> std::io::Result<()> {
-    let default_interface =
-        get_outbound_interface().ok_or(new_io_error("get default interface"))?;
-    let (gateway_v4, _) =
-        scoped().install(&Route, &default_interface.name, Install::Startup)?;
-
-    if gateway_v4 {
-        Ok(())
-    } else {
-        Err(new_io_error(
-            "cant set default route, default gateway not found",
-        ))
-    }
-}
-
-/// Point the scoped default routes at `iface` and its current gateways again,
-/// after the network changed. Does nothing once `active` is cleared: the TUN
-/// that asked for it has stopped, and its routes may be cleaned up already.
-pub fn repair_default_route(
-    iface: &OutboundInterface,
-    active: &AtomicBool,
+/// Sends all traffic to the TUN, leaving out 0.0.0.0/8 and ::/8.
+///
+/// Sockets bound to the outbound interface need no route of ours: with
+/// nothing scoped to that interface, XNU falls back to the default route,
+/// which it finds by looking up the unspecified address. Under 0.0.0.0/1
+/// that lookup would find the TUN route instead.
+pub fn setup_route_all(
+    _: &TunConfig,
+    tun_iface: &OutboundInterface,
 ) -> std::io::Result<()> {
-    let mut routes = scoped();
-    if !active.load(Ordering::SeqCst) {
-        return Ok(());
+    for r in super::spare_unspecified(&super::all_traffic_routes(
+        tun_iface.addr_v6.is_some(),
+    )) {
+        add_route(tun_iface, &r)?;
     }
-    routes.repair(&Route, iface)
+    Ok(())
 }
 
-/// Delete the scoped default routes [`maybe_add_default_route`] added. The
-/// routes through the TUN interface go away with it.
+/// The routes through the TUN interface go away with it.
 pub fn maybe_routes_clean_up(_: &TunConfig) -> std::io::Result<()> {
-    scoped().clean_up(&Route)
+    Ok(())
 }

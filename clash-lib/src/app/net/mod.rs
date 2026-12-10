@@ -1,10 +1,8 @@
-pub mod link_monitor;
 mod socket_mark;
-#[cfg(windows)]
-mod windows_route;
+pub mod sys;
 pub use socket_mark::SocketMark;
 #[cfg(all(windows, feature = "tun"))]
-pub(crate) use windows_route::{ReceivingTun, is_receiving_tun};
+pub(crate) use sys::ReceivingTun;
 
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
@@ -142,15 +140,11 @@ impl OutboundInterface {
     /// Whether sockets bound through `self` reach the network the same way as
     /// through `other`.
     pub fn same_binding(&self, other: &Self) -> bool {
-        // Windows binds sockets by interface index, so only whether each
-        // family is available matters, not the addresses themselves.
-        #[cfg(windows)]
-        let same_addrs = self.addr_v4.is_some() == other.addr_v4.is_some()
+        // Sockets are bound by interface index or name, never by address, so
+        // only whether each family is available matters.
+        let same_families = self.addr_v4.is_some() == other.addr_v4.is_some()
             && self.addr_v6.is_some() == other.addr_v6.is_some();
-        #[cfg(not(windows))]
-        let same_addrs =
-            self.addr_v4 == other.addr_v4 && self.addr_v6 == other.addr_v6;
-        self.index == other.index && self.name == other.name && same_addrs
+        self.index == other.index && self.name == other.name && same_families
     }
 }
 
@@ -196,10 +190,11 @@ pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
 pub fn get_outbound_interface() -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
-    #[cfg(windows)]
-    if let Some(outbound) = windows_route::default_interface() {
+    if let Some(outbound) = sys::default_interface()
+        .filter(|iface| iface.addr_v4.is_some() || iface.addr_v6.is_some())
+    {
         trace!(
-            "found Windows default outbound interface: {:?}, took: {}ms",
+            "found the default route's outbound interface: {:?}, took: {}ms",
             outbound,
             now.elapsed().as_millis()
         );
@@ -211,11 +206,8 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         .into_iter()
         .map(Into::into)
         .filter(|iface: &OutboundInterface| {
-            #[cfg(windows)]
-            if windows_route::is_receiving_tun(iface.index) {
-                return false;
-            }
-            !iface.name.contains("tun")
+            sys::carries_outbound(iface)
+                && !iface.name.contains("tun")
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
         })
         .collect::<Vec<_>>();
@@ -336,7 +328,7 @@ mod tests {
     use super::OutboundInterface;
 
     #[test]
-    fn same_binding_compares_addresses_where_sockets_bind_to_them() {
+    fn same_binding_ignores_renumbering() {
         let iface = |v4: &str, v6: Option<&str>| OutboundInterface {
             name: "eth0".into(),
             addr_v4: Some(v4.parse().unwrap()),
@@ -350,7 +342,7 @@ mod tests {
         };
         let current = iface("192.0.2.10", Some("2001:db8::10"));
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
-        assert_eq!(current.same_binding(&renumbered), cfg!(windows));
+        assert!(current.same_binding(&renumbered));
         assert!(!current.same_binding(&iface("192.0.2.10", None)));
     }
 
