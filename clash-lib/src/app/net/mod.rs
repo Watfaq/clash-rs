@@ -1,7 +1,7 @@
 mod socket_mark;
 pub mod sys;
 pub use socket_mark::SocketMark;
-#[cfg(all(windows, feature = "tun"))]
+#[cfg(feature = "tun")]
 pub(crate) use sys::ReceivingTun;
 
 use network_interface::{
@@ -36,7 +36,9 @@ impl InterfaceSelection {
     pub fn resolve(&self) -> Option<OutboundInterface> {
         match self {
             Self::Explicit(interface) => interface.resolve(),
-            Self::Detect => get_outbound_interface(),
+            Self::Detect => {
+                get_outbound_interface().map(OutboundInterface::detected)
+            }
             Self::Disabled => None,
         }
     }
@@ -47,7 +49,11 @@ pub static TUN_SOMARK: LazyLock<tokio::sync::RwLock<Option<SocketMark>>> =
 /// Detect the outbound interface and set the process defaults for standalone
 /// users.
 pub async fn init_net_config(tun_somark: Option<SocketMark>) {
-    set_net_config(get_outbound_interface(), tun_somark).await;
+    set_net_config(
+        get_outbound_interface().map(OutboundInterface::detected),
+        tun_somark,
+    )
+    .await;
 }
 
 pub(crate) async fn set_net_config(
@@ -64,9 +70,9 @@ pub(crate) async fn set_net_config(
     *mark = tun_somark;
 }
 
-/// Represents a parsed outbound interface for use in runtime.
+/// A parsed network interface.
 #[derive(Serialize, Debug, Clone)]
-pub struct OutboundInterface {
+pub struct InterfaceInfo {
     pub name: String,
     pub addr_v4: Option<Ipv4Addr>,
     pub netmask_v4: Option<Ipv4Addr>,
@@ -78,7 +84,34 @@ pub struct OutboundInterface {
     pub mac_addr: Option<String>,
 }
 
+/// An outbound interface, and why sockets are bound to it.
+#[derive(Serialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum OutboundInterface {
+    /// Named by the user: always bound.
+    Explicit(InterfaceInfo),
+    /// Detected to keep our traffic out of the TUN: bound only for
+    /// destinations the TUN would capture.
+    Detected(InterfaceInfo),
+}
+
+impl std::ops::Deref for OutboundInterface {
+    type Target = InterfaceInfo;
+
+    fn deref(&self) -> &InterfaceInfo {
+        match self {
+            Self::Explicit(info) | Self::Detected(info) => info,
+        }
+    }
+}
+
 impl From<NetworkInterface> for OutboundInterface {
+    fn from(iface: NetworkInterface) -> Self {
+        Self::Explicit(iface.into())
+    }
+}
+
+impl From<NetworkInterface> for InterfaceInfo {
     fn from(iface: NetworkInterface) -> Self {
         fn get_outbound_ip_from_interface(
             iface: &NetworkInterface,
@@ -123,7 +156,7 @@ impl From<NetworkInterface> for OutboundInterface {
         }
 
         let addr = get_outbound_ip_from_interface(&iface);
-        OutboundInterface {
+        InterfaceInfo {
             name: iface.name,
             addr_v4: addr.0.map(|x| x.ip),
             netmask_v4: addr.0.and_then(|x| x.netmask),
@@ -137,9 +170,22 @@ impl From<NetworkInterface> for OutboundInterface {
     }
 }
 impl OutboundInterface {
+    pub fn detected(self) -> Self {
+        match self {
+            Self::Explicit(info) | Self::Detected(info) => Self::Detected(info),
+        }
+    }
+
+    /// Both explicit or both detected: sockets are bound alike.
+    fn same_source(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+impl InterfaceInfo {
     /// Whether sockets bound through `self` reach the network the same way as
     /// through `other`.
-    pub fn same_binding(&self, other: &Self) -> bool {
+    pub fn same_binding(&self, other: &InterfaceInfo) -> bool {
         // Sockets are bound by interface index or name, never by address, so
         // only whether each family is available matters.
         let same_families = self.addr_v4.is_some() == other.addr_v4.is_some()
@@ -154,7 +200,7 @@ pub(crate) fn same_binding(
     b: Option<&OutboundInterface>,
 ) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.same_binding(b),
+        (Some(a), Some(b)) => a.same_source(b) && a.same_binding(b),
         (None, None) => true,
         _ => false,
     }
@@ -167,7 +213,9 @@ fn same_interface(
     b: Option<&OutboundInterface>,
 ) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.index == b.index && a.name == b.name,
+        (Some(a), Some(b)) => {
+            a.same_source(b) && a.index == b.index && a.name == b.name
+        }
         (None, None) => true,
         _ => false,
     }
@@ -408,16 +456,18 @@ mod tests {
 
     #[test]
     fn same_binding_ignores_renumbering() {
-        let iface = |v4: &str, v6: Option<&str>| OutboundInterface {
-            name: "eth0".into(),
-            addr_v4: Some(v4.parse().unwrap()),
-            addr_v6: v6.map(|ip| ip.parse().unwrap()),
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            index: 4,
-            mac_addr: None,
+        let iface = |v4: &str, v6: Option<&str>| {
+            OutboundInterface::Explicit(super::InterfaceInfo {
+                name: "eth0".into(),
+                addr_v4: Some(v4.parse().unwrap()),
+                addr_v6: v6.map(|ip| ip.parse().unwrap()),
+                netmask_v4: None,
+                broadcast_v4: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                index: 4,
+                mac_addr: None,
+            })
         };
         let current = iface("192.0.2.10", Some("2001:db8::10"));
         let renumbered = iface("192.0.2.20", Some("2001:db8::20"));
@@ -429,11 +479,11 @@ mod tests {
     fn keeps_one_value_per_binding_and_retires_stale_ones() {
         use super::PerBinding;
         let lo = local_interface();
-        let gone = OutboundInterface {
+        let gone = OutboundInterface::Explicit(super::InterfaceInfo {
             name: "crs-gone0".to_owned(),
             index: 999,
-            ..lo.clone()
-        };
+            ..super::InterfaceInfo::clone(&lo)
+        });
         let mut cache = PerBinding::default();
         assert!(cache.insert(Some(lo.clone()), "lo").is_empty());
         // Another binding does not displace a working one.
@@ -452,10 +502,10 @@ mod tests {
         assert_eq!(cache.get(None), Some(&"unbound again"));
 
         // The interface gained an address family: same connection.
-        let with_v6 = OutboundInterface {
+        let with_v6 = OutboundInterface::Explicit(super::InterfaceInfo {
             addr_v6: Some("2001:db8::7".parse().unwrap()),
-            ..lo.clone()
-        };
+            ..super::InterfaceInfo::clone(&lo)
+        });
         assert_eq!(cache.get(Some(&with_v6)), Some(&"lo"));
         assert_eq!(cache.insert(None, "unbound once more"), ["unbound again"]);
         assert_eq!(cache.get(Some(&lo)), Some(&"lo"));

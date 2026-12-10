@@ -6,7 +6,7 @@
 mod netlink_msg;
 
 #[cfg(target_os = "linux")]
-pub use imp::{EventSource, carries_outbound, default_interface};
+pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -44,6 +44,41 @@ mod imp {
 
     pub fn carries_outbound(_: &OutboundInterface) -> bool {
         true
+    }
+
+    /// The interface a socket with `mark` would send `protocol` to `dst`
+    /// through.
+    pub fn route_interface(
+        dst: std::net::SocketAddr,
+        protocol: socket2::Protocol,
+        mark: Option<u32>,
+    ) -> io::Result<u32> {
+        let fd = open(0)?;
+        let req = msg::route_request(dst, i32::from(protocol) as u8, mark);
+        // SAFETY: sending a buffer of the given length.
+        let sent =
+            unsafe { libc::send(fd.as_raw_fd(), req.as_ptr().cast(), req.len(), 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 4096];
+        let n = recv(&fd, &mut buf)?;
+        for (typ, payload) in msg::messages(&buf[..n]) {
+            match typ {
+                msg::RTM_NEWROUTE => {
+                    return msg::output_interface(payload)
+                        .ok_or_else(|| io::ErrorKind::NotFound.into());
+                }
+                msg::NLMSG_ERROR => {
+                    let code = i32::from_ne_bytes(
+                        payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap(),
+                    );
+                    return Err(io::Error::from_raw_os_error(-code));
+                }
+                _ => {}
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
     }
 
     fn open(groups: u32) -> io::Result<OwnedFd> {
@@ -137,7 +172,7 @@ mod imp {
         pending: VecDeque<LinkEvent>,
         /// The flags of each address known to exist, so a renewed one is
         /// not a change.
-        addresses: HashMap<(u32, u8, Vec<u8>), u32>,
+        addresses: Addresses,
     }
 
     impl EventSource {
@@ -163,21 +198,24 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             // Subscribed first, so no address added meanwhile is missed.
-            let addresses = msg::messages(&dump(msg::RTM_GETADDR, libc::AF_UNSPEC)?)
-                .filter(|&(typ, _)| typ == msg::RTM_NEWADDR)
-                .filter_map(|(_, payload)| msg::address(payload))
-                .map(|addr| (addr.key, addr.flags))
-                .collect();
+            let mut addresses =
+                msg::messages(&dump(msg::RTM_GETADDR, libc::AF_UNSPEC)?)
+                    .filter(|&(typ, _)| typ == msg::RTM_NEWADDR)
+                    .filter_map(|(_, payload)| msg::address(payload))
+                    .map(|addr| (addr.key, addr.flags))
+                    .collect();
             // Changes queued while the snapshot was taken may already be in
-            // it: report them all rather than drop them as unchanged.
+            // it: report them all rather than drop them as unchanged, but
+            // still track them, so later renewals are recognized.
             let mut pending = VecDeque::new();
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match recv(&fd, &mut buf) {
                     Ok(n) => {
-                        pending.extend(msg::messages(&buf[..n]).flat_map(
-                            |(typ, payload)| msg::link_event(typ, payload),
-                        ))
+                        for (typ, payload) in msg::messages(&buf[..n]) {
+                            is_change(&mut addresses, typ, payload);
+                            pending.extend(msg::link_event(typ, payload));
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e),
@@ -208,26 +246,29 @@ mod imp {
                     .async_io(Interest::READABLE, |fd| recv(fd, &mut buf))
                     .await?;
                 for (typ, payload) in msg::messages(&buf[..n]) {
-                    if !self.is_change(typ, payload) {
+                    if !is_change(&mut self.addresses, typ, payload) {
                         continue;
                     }
                     self.pending.extend(msg::link_event(typ, payload));
                 }
             }
         }
+    }
 
-        fn is_change(&mut self, typ: u16, payload: &[u8]) -> bool {
-            let addr = match typ {
-                msg::RTM_NEWADDR | msg::RTM_DELADDR => msg::address(payload),
-                _ => return true,
-            };
-            let Some(addr) = addr else { return false };
-            if typ == msg::RTM_DELADDR {
-                self.addresses.remove(&addr.key);
-                return true;
-            }
-            self.addresses.insert(addr.key, addr.flags) != Some(addr.flags)
+    type Addresses = HashMap<(u32, u8, Vec<u8>), u32>;
+
+    /// Whether a message reports a change, tracking addresses in `addresses`.
+    fn is_change(addresses: &mut Addresses, typ: u16, payload: &[u8]) -> bool {
+        let addr = match typ {
+            msg::RTM_NEWADDR | msg::RTM_DELADDR => msg::address(payload),
+            _ => return true,
+        };
+        let Some(addr) = addr else { return false };
+        if typ == msg::RTM_DELADDR {
+            addresses.remove(&addr.key);
+            return true;
         }
+        addresses.insert(addr.key, addr.flags) != Some(addr.flags)
     }
 
     #[cfg(test)]

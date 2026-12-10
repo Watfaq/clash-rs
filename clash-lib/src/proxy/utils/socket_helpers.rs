@@ -53,6 +53,46 @@ fn outbound_tcp_keepalive() -> TcpKeepalive {
     keepalive
 }
 
+/// Only Linux routes by socket marks.
+fn mark_value(so_mark: Option<SocketMark>) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    return so_mark.map(u32::from);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = so_mark;
+        None
+    }
+}
+
+/// The interface a socket sending to `dst` must be bound to, if any.
+///
+/// A detected interface only keeps our traffic out of the TUN: it is bound
+/// only where the TUN would capture `dst`, so destinations routed elsewhere
+/// (LAN, other VPNs) keep their route. Android routes for us, and loopback
+/// is unreachable through a physical interface.
+fn binding_for(
+    iface: Option<&OutboundInterface>,
+    dst: Option<SocketAddr>,
+    protocol: socket2::Protocol,
+    so_mark: Option<SocketMark>,
+) -> Option<&OutboundInterface> {
+    let iface = iface.filter(|_| !cfg!(target_os = "android"))?;
+    match dst {
+        Some(dst) if dst.ip().is_loopback() => None,
+        Some(dst)
+            if matches!(iface, OutboundInterface::Detected(_))
+                && !crate::app::net::sys::routes_into_tun(
+                    dst,
+                    protocol,
+                    mark_value(so_mark),
+                ) =>
+        {
+            None
+        }
+        _ => Some(iface),
+    }
+}
+
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
@@ -79,9 +119,8 @@ pub async fn new_tcp_stream(
     };
     debug!("created tcp socket");
 
-    if !cfg!(target_os = "android")
-        && let Some(iface) = iface
-        && !endpoint.ip().is_loopback()
+    if let Some(iface) =
+        binding_for(iface, Some(endpoint), socket2::Protocol::TCP, so_mark)
     {
         must_bind_socket_on_interface(&socket, iface, family)?;
         trace!("tcp socket bound to interface: {socket:?}");
@@ -324,11 +363,8 @@ pub fn new_udp_socket_blocking(
     };
     debug!("created udp socket");
 
-    // Android handles interface routing. Binding to an interface would
-    // also prevent reaching loopback destinations on other platforms.
-    let dst_is_loopback = family_hint.map(|a| a.ip().is_loopback()).unwrap_or(false);
     let bind_iface =
-        iface.filter(|_| !cfg!(target_os = "android") && !dst_is_loopback);
+        binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
     if let Some(iface) = bind_iface {
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(
             |error| {
@@ -588,6 +624,58 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(feature = "tun")]
+    fn detected_interfaces_are_bound_only_where_the_tun_would_capture() {
+        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let tcp = socket2::Protocol::TCP;
+        let Ok(index) = crate::app::net::sys::route_interface(dst, tcp, None) else {
+            return; // no route lookup or no route here
+        };
+        let uplink = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
+            name: "uplink".into(),
+            addr_v4: Some("192.0.2.1".parse().unwrap()),
+            addr_v6: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 9999,
+            mac_addr: None,
+        });
+        let detected = uplink.clone().detected();
+        let android = cfg!(target_os = "android");
+
+        // Chosen explicitly: always bound.
+        assert_eq!(
+            binding_for(Some(&uplink), Some(dst), tcp, None).is_some(),
+            !android
+        );
+        // Detected, and no TUN of ours on the route: the system routes it.
+        assert!(binding_for(Some(&detected), Some(dst), tcp, None).is_none());
+        // Unknown destination: bound, to be safe.
+        assert_eq!(
+            binding_for(Some(&detected), None, tcp, None).is_some(),
+            !android
+        );
+        assert!(
+            binding_for(
+                Some(&uplink),
+                Some("127.0.0.1:443".parse().unwrap()),
+                tcp,
+                None
+            )
+            .is_none()
+        );
+
+        // Pretend the route's interface is our TUN.
+        let _tun = crate::app::net::ReceivingTun::register(index);
+        assert_eq!(
+            binding_for(Some(&detected), Some(dst), tcp, None).is_some(),
+            !android
+        );
+    }
+
     /// Locate the loopback network interface on the current host.
     /// Returns `None` if the interface cannot be found or enumeration fails.
     fn find_loopback_iface() -> Option<OutboundInterface> {
@@ -599,17 +687,19 @@ mod tests {
                 _ => false,
             })
         })?;
-        Some(OutboundInterface {
-            name: lo.name,
-            addr_v4: Some(Ipv4Addr::LOCALHOST),
-            addr_v6: Some(Ipv6Addr::LOCALHOST),
-            index: lo.index,
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            mac_addr: None,
-        })
+        Some(OutboundInterface::Explicit(
+            crate::app::net::InterfaceInfo {
+                name: lo.name,
+                addr_v4: Some(Ipv4Addr::LOCALHOST),
+                addr_v6: Some(Ipv6Addr::LOCALHOST),
+                index: lo.index,
+                netmask_v4: None,
+                broadcast_v4: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                mac_addr: None,
+            },
+        ))
     }
 
     // Regression test for https://github.com/Watfaq/clash-rs/issues/1399.
