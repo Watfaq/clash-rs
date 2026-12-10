@@ -24,6 +24,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
+        net::PerBinding,
     },
     proxy::{
         DialWithConnector,
@@ -37,7 +38,7 @@ use crate::{
     session::Session,
 };
 
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use self::{
     datagram::TuicDatagramOutbound,
@@ -90,7 +91,14 @@ pub struct Handler {
     /// Shared with the Wind outbound; cancelling it on drop stops the
     /// reconnect supervisor and closes the connection.
     ctx: Arc<AppContext>,
-    outbound: OnceCell<Arc<TuicOutbound>>,
+    outbound: Mutex<PerBinding<Connected>>,
+}
+
+/// An outbound, its context and the interface it was built for.
+struct Connected {
+    outbound: Arc<TuicOutbound>,
+    /// A child of the handler's: cancelled when the outbound is retired.
+    ctx: Arc<AppContext>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -200,7 +208,7 @@ impl Handler {
         Self {
             opts,
             ctx: Arc::new(AppContext::default()),
-            outbound: OnceCell::new(),
+            outbound: Mutex::default(),
         }
     }
 
@@ -341,25 +349,39 @@ impl Handler {
         Ok(Arc::new(outbound))
     }
 
+    /// The outbound for the session's interface binding.
     async fn get_outbound(
         &self,
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
-    ) -> Result<Arc<TuicOutbound>> {
-        // The endpoint is built once and shared, so the first session's
-        // interface / routing mark wins; these are process-wide settings in
-        // practice (`interface-name` / `routing-mark`).
-        self.outbound
-            .get_or_try_init(|| {
-                Self::init_outbound(
-                    self.opts.clone(),
-                    self.ctx.clone(),
-                    resolver.clone(),
-                    sess,
-                )
-            })
-            .await
-            .cloned()
+    ) -> Result<(Arc<TuicOutbound>, Arc<AppContext>)> {
+        // Wind reconnects by itself: one outbound per binding is enough.
+        let mut outbounds = self.outbound.lock().await;
+        if let Some(c) = outbounds.get(sess.iface.as_ref()) {
+            return Ok((c.outbound.clone(), c.ctx.clone()));
+        }
+        let ctx = Arc::new(AppContext {
+            tasks: Default::default(),
+            token: self.ctx.token.child_token(),
+        });
+        let outbound = Self::init_outbound(
+            self.opts.clone(),
+            ctx.clone(),
+            resolver.clone(),
+            sess,
+        )
+        .await?;
+        let retired = outbounds.insert(
+            sess.iface.clone(),
+            Connected {
+                outbound: outbound.clone(),
+                ctx: ctx.clone(),
+            },
+        );
+        for retired in retired {
+            retired.ctx.token.cancel();
+        }
+        Ok((outbound, ctx))
     }
 
     async fn do_connect_stream(
@@ -367,7 +389,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<BoxedInstrumentedStream> {
-        let outbound = self.get_outbound(sess, &resolver).await?;
+        let (outbound, _) = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
             self.opts.request_timeout,
@@ -386,8 +408,8 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<BoxedInstrumentedDatagram> {
-        let outbound = self.get_outbound(sess, &resolver).await?;
-        let quic_udp = TuicDatagramOutbound::new(outbound, self.ctx.clone(), sess);
+        let (outbound, ctx) = self.get_outbound(sess, &resolver).await?;
+        let quic_udp = TuicDatagramOutbound::new(outbound, ctx, sess);
         let s = InstrumentedDatagramWrapper::new(quic_udp);
         s.append_to_chain(self.name()).await;
         Ok(Box::new(s))
@@ -577,8 +599,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let outbound = handler
             .outbound
-            .get()
+            .lock()
+            .await
+            .get(None)
             .expect("outbound must be initialized")
+            .outbound
             .clone();
         outbound
             .connection
@@ -943,8 +968,11 @@ mod tests {
         // default 500ms backoff.
         let outbound = handler
             .outbound
-            .get()
+            .lock()
+            .await
+            .get(None)
             .expect("outbound must be initialized")
+            .outbound
             .clone();
         outbound
             .connection

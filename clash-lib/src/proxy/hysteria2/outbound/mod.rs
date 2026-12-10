@@ -12,6 +12,7 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
+        net::PerBinding,
     },
     common::tls::{DefaultTlsVerifier, build_tls_client_config},
     proxy::{
@@ -113,7 +114,8 @@ pub struct Handler {
     // Each connection wraps these in its own deferred-crypto client config.
     quic_config: Arc<QuicClientConfig>,
     transport: Arc<TransportConfig>,
-    conn: Mutex<Option<Arc<HysteriaConnection>>>,
+    /// The connection and the interface it was made through.
+    conn: Mutex<PerBinding<Arc<HysteriaConnection>>>,
     next_session_id: AtomicU32,
     // a send request guard to keep the connection alive
     guard: Mutex<Option<H3ClientGuard>>,
@@ -181,7 +183,7 @@ impl Handler {
             quic_config,
             transport,
             next_session_id: AtomicU32::new(0),
-            conn: Mutex::new(None),
+            conn: Mutex::default(),
             guard: Mutex::new(None),
             support_udp: RwLock::new(true),
         })
@@ -351,9 +353,8 @@ impl Handler {
     ) -> std::io::Result<Arc<HysteriaConnection>> {
         let mut quinn_conn_lock = self.conn.lock().await;
 
-        match (*quinn_conn_lock).as_ref().filter(|s| {
+        match quinn_conn_lock.get(sess.iface.as_ref()).filter(|s| {
             match s.conn.close_reason() {
-                // rust should have inspect method on Option and Result!
                 Some(reason) => {
                     tracing::debug!("old connection closed: {:?}", reason);
                     false
@@ -379,7 +380,11 @@ impl Handler {
                     Some(driver),
                     Some(guard),
                 );
-                *quinn_conn_lock = Some(hyst_conn.clone());
+                for retired in
+                    quinn_conn_lock.insert(sess.iface.clone(), hyst_conn.clone())
+                {
+                    retired.conn.close(0u32.into(), b"outbound interface gone");
+                }
                 *self.guard.lock().await = None;
                 Ok(hyst_conn)
             }

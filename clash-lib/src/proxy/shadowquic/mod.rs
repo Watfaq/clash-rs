@@ -6,14 +6,13 @@ use std::{
 use async_trait::async_trait;
 
 use compat::UdpSessionWrapper;
-#[cfg(socket_mark)]
-use shadowquic::utils::socket_opt::SocketFactory;
 use shadowquic::{
     config,
     dns::ResolverManager,
     msgs::socks5::SocksAddr as SQAddr,
     quic::QuicClient,
     shadowquic::{EndClient, outbound::ShadowQuicClient},
+    utils::socket_opt::SocketFactory,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::PollSender;
@@ -26,8 +25,10 @@ use crate::{
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
+        net::{OutboundInterface, PerBinding},
     },
     common::errors::new_io_error,
+    proxy::utils::must_bind_socket_on_interface,
     session::{Session, SocksAddr},
 };
 
@@ -56,6 +57,24 @@ impl SocketFactory for MarkedSocketFactory {
     }
 }
 
+/// Binds ShadowQUIC's sockets as Clash binds its own: per platform, e.g. not
+/// at all on Android.
+struct BoundSocketFactory {
+    inner: Arc<dyn SocketFactory>,
+    iface: OutboundInterface,
+}
+
+#[async_trait]
+impl SocketFactory for BoundSocketFactory {
+    async fn create_socket(&self) -> io::Result<socket2::Socket> {
+        let socket = self.inner.create_socket().await?;
+        // Bound already; `Socket::domain` is Linux-only.
+        let domain = socket.local_addr()?.domain();
+        must_bind_socket_on_interface(&socket, &self.iface, domain)?;
+        Ok(socket)
+    }
+}
+
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
@@ -74,7 +93,7 @@ impl CachedConnection {
 pub struct Handler {
     name: String,
     opts: HandlerOptions,
-    conn: RwLock<Option<CachedConnection>>,
+    conn: RwLock<PerBinding<CachedConnection>>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,14 +147,15 @@ impl Handler {
         // Clash's platform policy, after the socket has
         // been bound and protected.
         cfg.socket_opt.fw_mark = None;
-        cfg.socket_opt.bind_interface = sess
-            .iface
-            .as_ref()
-            .map(|iface| config::Interface::Device(iface.name.clone()));
+        cfg.socket_opt.bind_interface = None;
         cfg.addr = addr.to_string();
-        let ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
-        #[cfg(socket_mark)]
-        let mut ep = ep;
+        let mut ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
+        if let Some(iface) = &sess.iface {
+            ep.socket_factory = Arc::new(BoundSocketFactory {
+                inner: ep.socket_factory,
+                iface: iface.clone(),
+            });
+        }
         #[cfg(socket_mark)]
         if let Some(mark) = sess.so_mark {
             ep.socket_factory = Arc::new(MarkedSocketFactory {
@@ -151,31 +171,40 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<SQConn> {
+        let iface = sess.iface.as_ref();
         if let Some(conn) = self
             .conn
             .read()
             .await
-            .as_ref()
+            .get(iface)
             .and_then(CachedConnection::live)
         {
             return Ok(conn);
         }
         let mut cached = self.conn.write().await;
-        if let Some(conn) = cached.as_ref().and_then(CachedConnection::live) {
+        if let Some(conn) = cached.get(iface).and_then(CachedConnection::live) {
             return Ok(conn);
         }
         let addr = self
-            .resolve_peer(resolver, cached.as_ref().map(|c| c.peer))
+            .resolve_peer(resolver, cached.get(iface).map(|c| c.peer))
             .await?;
         let ep = self.prepare_endpoint(sess, addr);
         let newconn = ep.get_conn().await.map_err(|x| {
             io::Error::other(format!("can't open shadowquic connection due to:{x}"))
         })?;
-        *cached = Some(CachedConnection {
-            _endpoint: ep,
-            peer: addr,
-            connection: newconn.clone(),
-        });
+        let retired = cached.insert(
+            sess.iface.clone(),
+            CachedConnection {
+                _endpoint: ep,
+                peer: addr,
+                connection: newconn.clone(),
+            },
+        );
+        for retired in retired {
+            retired
+                .connection
+                .close(0u32.into(), b"outbound interface gone");
+        }
         Ok(newconn)
     }
 }
