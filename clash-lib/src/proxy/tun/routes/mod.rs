@@ -1,9 +1,10 @@
 //! TUN routes. Each platform module provides the same functions:
 //!
 //! - `add_route`: send one destination range to the TUN;
-//! - `setup_route_all`: send all traffic to the TUN while outbound traffic
-//!   still reaches the network;
 //! - `maybe_routes_clean_up`: undo what the TUN set up.
+//!
+//! Linux and FreeBSD also provide `setup_policy_routing`, which sends all
+//! traffic to the TUN while our own still reaches the network.
 
 #[cfg(target_os = "freebsd")]
 mod freebsd;
@@ -41,8 +42,8 @@ use self::windows as platform;
 
 #[cfg(target_os = "freebsd")]
 pub use freebsd::ensure_tun_device;
+use platform::add_route;
 pub use platform::maybe_routes_clean_up;
-use platform::{add_route, setup_route_all};
 
 use tracing::warn;
 
@@ -134,6 +135,58 @@ fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
     spared
 }
 
+/// Linux and FreeBSD send all traffic to the TUN by policy routing, keeping
+/// our own traffic out with a socket mark or a separate FIB.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn add_routes(
+    cfg: &TunConfig,
+    tun_iface: &crate::app::net::OutboundInterface,
+) -> std::io::Result<()> {
+    if cfg.route_all {
+        return platform::setup_policy_routing(cfg, tun_iface);
+    }
+    for r in &distinct(cfg.routes.clone()) {
+        add_route(tun_iface, r)?;
+    }
+    // FreeBSD has no socket marks: our own DIRECT traffic to the listed
+    // destinations must take the bypass FIB.
+    #[cfg(target_os = "freebsd")]
+    freebsd::setup_partial_fib(cfg, tun_iface)?;
+    Ok(())
+}
+
+/// Elsewhere all traffic goes through the two halves of each family, which
+/// leaves the system's default route in place. The TUN may not list its IPv6
+/// address yet, so the configuration decides.
+///
+/// macOS spares the unspecified address: sockets bound to the outbound
+/// interface with nothing scoped to it fall back to the default route, which
+/// XNU finds by looking that address up.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn add_routes(
+    cfg: &TunConfig,
+    tun_iface: &crate::app::net::OutboundInterface,
+) -> std::io::Result<()> {
+    let routes = if cfg.route_all {
+        all_traffic_routes(cfg.gateway_v6.is_some())
+    } else {
+        cfg.routes.clone()
+    };
+    #[cfg(target_os = "macos")]
+    let routes = spare_unspecified(&routes);
+    for r in &distinct(routes) {
+        add_route(tun_iface, r)?;
+    }
+    Ok(())
+}
+
+/// `routes` without repeats: adding a route twice fails.
+fn distinct(mut routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
 #[allow(dead_code)]
 pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> {
     if cfg.route_all
@@ -150,24 +203,8 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
                 "route_all is enabled, all traffic will be routed through the tun \
                  interface"
             );
-
-            setup_route_all(cfg, &tun_iface)?;
-        } else {
-            #[cfg(target_os = "macos")]
-            let routes = spare_unspecified(&cfg.routes);
-            #[cfg(not(target_os = "macos"))]
-            let routes = cfg.routes.clone();
-            for r in &routes {
-                add_route(&tun_iface, r)?;
-            }
-            // Even in partial mode we must push the clash process onto the
-            // bypass FIB so its own DIRECT outbounds don't loop back into the
-            // tun for the per-listed destinations (FreeBSD has no fwmark).
-            #[cfg(target_os = "freebsd")]
-            {
-                freebsd::setup_partial_fib(cfg, &tun_iface)?;
-            }
         }
+        add_routes(cfg, &tun_iface)?;
 
         #[cfg(windows)]
         windows::configure_dns(cfg, &tun_iface)?;
@@ -180,11 +217,19 @@ pub fn maybe_add_routes(cfg: &TunConfig, tun_name: &str) -> std::io::Result<()> 
 mod tests {
     use std::net::IpAddr;
 
-    use super::{all_traffic_routes, spare_unspecified};
+    use super::{all_traffic_routes, distinct, spare_unspecified};
 
     fn covered(routes: &[ipnet::IpNet], ip: &str) -> bool {
         let ip: IpAddr = ip.parse().unwrap();
         routes.iter().any(|r| r.contains(&ip))
+    }
+
+    #[test]
+    fn repeated_routes_are_added_once() {
+        let routes: Vec<ipnet::IpNet> = ["10.0.0.0/8", "192.0.2.0/24", "10.0.0.0/8"]
+            .map(|r| r.parse().unwrap())
+            .to_vec();
+        assert_eq!(distinct(routes).len(), 2);
     }
 
     #[test]
